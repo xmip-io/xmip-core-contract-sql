@@ -3,7 +3,7 @@ name = "xmip-core-contract-sql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-contract-sql"
+repository = "https://github.com/xmip-io/xmip-core-contract-sql"
 description = "SQL content contract: statements tokenize and split cleanly with balanced quotes, comments and parentheses, each beginning as SELECT, INSERT, UPDATE, DELETE, MERGE, DDL, DCL or TCL; a Location that names the statement kinds it allows holds every script to them. A xmip-core-contract technology."
 publish.workspace = true
 

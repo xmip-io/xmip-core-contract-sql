@@ -1,7 +1,7 @@
 # xmip-core-contract-sql
 
 The SQL content contract, a technology of
-[xmip-core-contract](https://github.com/IlleNilsson/xmip-core-contract).
+[xmip-core-contract](https://github.com/xmip-io/xmip-core-contract).
 
 Two claims. **Well-formedness is a given**: the Stream is UTF-8 text that
 tokenizes and splits cleanly — balanced quotes, comments and parentheses,
@@ -45,4 +45,4 @@ the declaration builds nothing the contract capability does not.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
