@@ -7,6 +7,10 @@
 //! else becomes a [`Token`] carrying the line and column it began on. Reading
 //! stops at the first quote or comment that never closes, and what was read up
 //! to there is still returned so the caller can say which statement it was in.
+//! A token's text is a view of the script, copied only where a doubled quote
+//! was read as one.
+
+use std::borrow::Cow;
 
 use codec::char_reader::CharReader;
 use sql::Delimiter;
@@ -28,24 +32,25 @@ pub enum TokenKind {
 
 /// One token and where it began, line and column both counted from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
+pub struct Token<'a> {
     pub kind: TokenKind,
-    pub text: String,
+    pub text: Cow<'a, str>,
     pub line: usize,
     pub column: usize,
 }
 
-impl Token {
+impl Token<'_> {
     /// Whether this is the punctuation character `c`.
     #[must_use]
     pub fn is_punct(&self, c: char) -> bool {
         self.kind == TokenKind::Punct && self.text.starts_with(c)
     }
 
-    /// The bare word in upper case, or `None` for any other token.
+    /// The bare word as written, or `None` for any other token. A keyword is
+    /// matched without regard to case.
     #[must_use]
-    pub fn word(&self) -> Option<String> {
-        (self.kind == TokenKind::Word).then(|| self.text.to_ascii_uppercase())
+    pub fn word(&self) -> Option<&str> {
+        (self.kind == TokenKind::Word).then_some(&*self.text)
     }
 }
 
@@ -61,15 +66,15 @@ pub struct LexError {
 
 /// The tokens read, and the error that stopped reading if one did.
 #[derive(Debug, Default)]
-pub struct Lexed {
-    pub tokens: Vec<Token>,
+pub struct Lexed<'a> {
+    pub tokens: Vec<Token<'a>>,
     pub error: Option<LexError>,
 }
 
 /// Reads `text` into tokens. Whitespace is any Unicode whitespace, a word may
 /// hold any letter, and a column counts characters.
 #[must_use]
-pub fn tokenize(text: &str) -> Lexed {
+pub fn tokenize(text: &str) -> Lexed<'_> {
     let mut reader = CharReader::new(text);
     let mut lexed = Lexed::default();
     while let Some(c) = reader.peek() {
@@ -103,23 +108,20 @@ pub fn tokenize(text: &str) -> Lexed {
                     lexed.error = Some(unterminated(what, code, line));
                     return lexed;
                 };
-                (kind, text)
+                (kind, Cow::Owned(text))
             }
             _ if c.is_alphabetic() || c == '_' => (
                 TokenKind::Word,
-                reader
-                    .take_while(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                    .to_string(),
+                Cow::Borrowed(reader.take_while(|c| c.is_alphanumeric() || c == '_' || c == '$')),
             ),
             _ if c.is_ascii_digit() => (
                 TokenKind::Number,
-                reader
-                    .take_while(|c| c.is_ascii_alphanumeric() || c == '.')
-                    .to_string(),
+                Cow::Borrowed(reader.take_while(|c| c.is_ascii_alphanumeric() || c == '.')),
             ),
             _ => {
+                let start = reader.offset();
                 reader.bump();
-                (TokenKind::Punct, c.to_string())
+                (TokenKind::Punct, Cow::Borrowed(reader.since(start)))
             }
         };
         lexed.tokens.push(Token {
@@ -153,7 +155,11 @@ mod tests {
     fn kinds(text: &str) -> Vec<(TokenKind, String)> {
         let lexed = tokenize(text);
         assert!(lexed.error.is_none(), "{:?}", lexed.error);
-        lexed.tokens.into_iter().map(|t| (t.kind, t.text)).collect()
+        lexed
+            .tokens
+            .into_iter()
+            .map(|t| (t.kind, t.text.into_owned()))
+            .collect()
     }
 
     #[test]
@@ -161,10 +167,10 @@ mod tests {
         let lexed = tokenize("SELECT a,\n  b2 FROM t WHERE x >= 1.5;");
         assert!(lexed.error.is_none());
         let t = &lexed.tokens;
-        assert_eq!(t[0].word().as_deref(), Some("SELECT"));
+        assert_eq!(t[0].word(), Some("SELECT"));
         assert_eq!((t[1].line, t[1].column), (1, 8));
         assert!(t[2].is_punct(','));
-        assert_eq!((t[3].line, t[3].column, t[3].text.as_str()), (2, 3, "b2"));
+        assert_eq!((t[3].line, t[3].column, &*t[3].text), (2, 3, "b2"));
         assert_eq!(t[8].kind, TokenKind::Punct);
         assert_eq!(t[10].text, "1.5");
         assert!(t[11].is_punct(';'));
@@ -182,15 +188,21 @@ mod tests {
     #[test]
     fn an_unterminated_construct_names_its_line_and_keeps_what_was_read() {
         let lexed = tokenize("SELECT 1;\n/* open\nstill open");
-        let error = lexed.error.expect("error");
+        let error = lexed
+            .error
+            .expect("an unclosed construct should stop the reading");
         assert_eq!(error.code, "unterminated-comment");
         assert_eq!(error.line, 2);
         assert_eq!(lexed.tokens.len(), 3);
 
-        let error = tokenize("SELECT 'a''b").error.expect("error");
+        let error = tokenize("SELECT 'a''b")
+            .error
+            .expect("an unclosed construct should stop the reading");
         assert_eq!(error.code, "unterminated-string");
         assert_eq!(error.message, "the string opened at line 1 never closes");
-        let error = tokenize("SELECT \"a").error.expect("error");
+        let error = tokenize("SELECT \"a")
+            .error
+            .expect("an unclosed construct should stop the reading");
         assert_eq!(error.code, "unterminated-identifier");
         assert!(tokenize("SELECT 1 -- trailing").error.is_none());
     }
@@ -200,23 +212,19 @@ mod tests {
         let lexed = tokenize("SELECT\u{a0}größe,\u{3000}'Zoë 名前' /* é */ FROM\u{2003}\"täble\";");
         assert!(lexed.error.is_none(), "{:?}", lexed.error);
         let t = &lexed.tokens;
-        assert_eq!((t[1].kind, t[1].text.as_str()), (TokenKind::Word, "größe"));
+        assert_eq!((t[1].kind, &*t[1].text), (TokenKind::Word, "größe"));
         assert_eq!(t[1].column, 8);
-        assert_eq!(
-            (t[3].kind, t[3].text.as_str()),
-            (TokenKind::Text, "Zoë 名前")
-        );
+        assert_eq!((t[3].kind, &*t[3].text), (TokenKind::Text, "Zoë 名前"));
         assert_eq!(t[3].column, 15);
-        assert_eq!(t[4].word().as_deref(), Some("FROM"));
-        assert_eq!(
-            (t[5].kind, t[5].text.as_str()),
-            (TokenKind::Identifier, "täble")
-        );
+        assert_eq!(t[4].word(), Some("FROM"));
+        assert_eq!((t[5].kind, &*t[5].text), (TokenKind::Identifier, "täble"));
         assert!(t[6].is_punct(';'));
         assert_eq!(t[2].text, ",");
         let stray = tokenize("SELECT €");
         assert_eq!(stray.tokens[1].text, "€");
-        let error = tokenize("SELECT 'öpen\u{a0}").error.expect("error");
+        let error = tokenize("SELECT 'öpen\u{a0}")
+            .error
+            .expect("an unclosed construct should stop the reading");
         assert_eq!(error.code, "unterminated-string");
     }
 }
