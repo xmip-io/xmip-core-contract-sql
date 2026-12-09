@@ -59,14 +59,6 @@ impl Class {
         }
     }
 
-    /// The class `verb` belongs to; `CALL` and `SET` belong to none.
-    #[must_use]
-    pub fn of_verb(verb: Verb) -> Option<Class> {
-        Class::ALL
-            .into_iter()
-            .find(|class| class.members().contains(&verb))
-    }
-
     /// The kinds in the class.
     #[must_use]
     pub fn members(self) -> &'static [Verb] {
@@ -127,7 +119,10 @@ impl<'a> Script<'a> {
         if let Some(error) = lexed.error {
             // The construct that never closed is in the statement being read:
             // the trailing one, or the one after the last `;`.
-            let ordinal = script.statements.len() + usize::from(!trailing);
+            let ordinal = script
+                .statements
+                .len()
+                .saturating_add(usize::from(!trailing));
             script
                 .issues
                 .push(issue(error.code, error.message, ordinal));
@@ -137,15 +132,15 @@ impl<'a> Script<'a> {
 
     /// Records the statement `tokens` form, if any, and its issues.
     fn close(&mut self, tokens: &[&Token<'a>]) {
-        let Some(first) = tokens.first() else {
+        let Some((first, rest)) = tokens.split_first() else {
             return;
         };
-        let ordinal = self.statements.len() + 1;
+        let ordinal = self.statements.len().saturating_add(1);
         if let Some(message) = imbalance(tokens) {
             self.issues
                 .push(issue("unbalanced-parenthesis", message, ordinal));
         }
-        let (kind, unknown) = classify(tokens);
+        let (kind, unknown) = classify(first, rest);
         if let Some(message) = unknown {
             self.issues
                 .push(issue("unknown-statement", message, ordinal));
@@ -176,20 +171,20 @@ fn imbalance(tokens: &[&Token<'_>]) -> Option<String> {
             if depth == 0 {
                 opened = token.line;
             }
-            depth += 1;
+            depth = depth.saturating_add(1);
         } else if token.is_punct(')') {
             if depth == 0 {
                 return Some(format!("a `)` at line {} closes nothing", token.line));
             }
-            depth -= 1;
+            depth = depth.saturating_sub(1);
         }
     }
     (depth > 0).then(|| format!("the `(` at line {opened} never closes"))
 }
 
-/// The statement's kind, and the message when it has none.
-fn classify(tokens: &[&Token<'_>]) -> (Option<Verb>, Option<String>) {
-    let first = tokens[0];
+/// The kind of the statement that opens with `first`, `rest` after it, and
+/// the message when it has none.
+fn classify(first: &Token<'_>, rest: &[&Token<'_>]) -> (Option<Verb>, Option<String>) {
     let Some(word) = first.word() else {
         let message = format!(
             "begins with {:?} at line {}, not a keyword",
@@ -209,9 +204,9 @@ fn classify(tokens: &[&Token<'_>]) -> (Option<Verb>, Option<String>) {
         return (Some(kind), None);
     }
     let mut depth = 0usize;
-    for token in &tokens[1..] {
+    for token in rest {
         if token.is_punct('(') {
-            depth += 1;
+            depth = depth.saturating_add(1);
         } else if token.is_punct(')') {
             depth = depth.saturating_sub(1);
         } else if depth == 0
@@ -327,9 +322,6 @@ mod tests {
     fn classes_partition_the_kinds_they_name() {
         assert_eq!(Class::of_name("READ-ONLY"), Some(Class::ReadOnly));
         assert_eq!(Verb::of_name("Merge"), Some(Verb::Merge));
-        assert_eq!(Class::of_verb(Verb::Merge), Some(Class::Dml));
-        assert_eq!(Class::of_verb(Verb::Call), None);
-        assert_eq!(Class::of_verb(Verb::Set), None);
         let classed: usize = Class::ALL.iter().map(|c| c.members().len()).sum();
         assert_eq!(classed, Verb::ALL.len() - 2);
         for kind in Verb::ALL {

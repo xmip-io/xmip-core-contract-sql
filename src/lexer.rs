@@ -7,8 +7,8 @@
 //! else becomes a [`Token`] carrying the line and column it began on. Reading
 //! stops at the first quote or comment that never closes, and what was read up
 //! to there is still returned so the caller can say which statement it was in.
-//! A token's text is a view of the script, copied only where a doubled quote
-//! was read as one.
+//! A word, a number or a punctuation character is a view of the script; a
+//! quoted run is the unescaped copy `xmip-core-library-sql` reads it into.
 
 use std::borrow::Cow;
 
