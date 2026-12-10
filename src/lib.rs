@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A Party's Stream is read here, so no count or index taken from it wraps or
+// panics; the tests' own made-up input is left to them.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! The SQL content contract — a technology of `xmip-core-contract`.
 //!
@@ -70,27 +76,29 @@ impl Allowed {
     /// A word that is neither a kind nor a class, or an empty word.
     pub fn parse(reference: &str) -> Result<Self, ContractError> {
         let mut kinds = BTreeSet::new();
-        let mut words = Vec::new();
+        let mut written = String::with_capacity(reference.len());
         for word in reference.split(',').map(str::trim) {
             if let Some(class) = Class::of_name(word) {
                 kinds.extend(class.members().iter().copied());
             } else if let Some(kind) = Verb::of_name(word) {
                 kinds.insert(kind);
             } else {
-                return Err(ContractError {
-                    message: format!(
-                        "{word:?} is not a statement kind or class; the kinds are {} and the \
-                         classes {}",
-                        names(Verb::ALL.iter().map(|k| k.name())),
-                        names(Class::ALL.iter().map(|c| c.name())),
-                    ),
-                });
+                return Err(ContractError::new(format!(
+                    "{word:?} is not a statement kind or class; the kinds are {} and the \
+                     classes {}",
+                    names(Verb::ALL.map(Verb::name)),
+                    names(Class::ALL.map(Class::name)),
+                )));
             }
-            words.push(word.to_ascii_lowercase());
+            if !written.is_empty() {
+                written.push(',');
+            }
+            written.push_str(word);
         }
+        written.make_ascii_lowercase();
         Ok(Self {
             kinds,
-            reference: words.join(","),
+            reference: written,
         })
     }
 
@@ -108,12 +116,20 @@ impl Allowed {
 }
 
 #[cfg(feature = "default")]
-fn names<'a>(words: impl Iterator<Item = &'a str>) -> String {
-    words.collect::<Vec<_>>().join(", ")
+fn names<'a>(words: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for word in words {
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// The SQL contract, bare or bound to an allowed set of statement kinds.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct SqlContract {
     descriptor: ContractDescriptor,
     allowed: Option<Allowed>,
@@ -125,7 +141,7 @@ impl SqlContract {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            descriptor: descriptor("sql"),
+            descriptor: descriptor("sql".to_string()),
             allowed: None,
         }
     }
@@ -134,7 +150,7 @@ impl SqlContract {
     #[must_use]
     pub fn allowing(allowed: Allowed) -> Self {
         Self {
-            descriptor: descriptor(&format!("sql:{}", allowed.reference())),
+            descriptor: descriptor(format!("sql:{}", allowed.reference())),
             allowed: Some(allowed),
         }
     }
@@ -154,9 +170,9 @@ impl Default for SqlContract {
 }
 
 #[cfg(feature = "default")]
-fn descriptor(id: &str) -> ContractDescriptor {
+fn descriptor(id: String) -> ContractDescriptor {
     ContractDescriptor {
-        id: ContractId(id.to_string()),
+        id: ContractId(id),
         version: "1".to_string(),
         representation: "application/sql".to_string(),
     }
@@ -169,13 +185,11 @@ impl Contract for SqlContract {
     }
 
     fn identify(&self, stream: &Stream) -> Result<bool, ContractError> {
-        if stream.media_type().is_some_and(|m| {
-            m.split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("application/sql")
-        }) {
+        if stream
+            .media_type()
+            .map(contract::media::essence)
+            .is_some_and(|essence| essence.eq_ignore_ascii_case("application/sql"))
+        {
             return Ok(true);
         }
         // Text whose first statement begins with a keyword is SQL enough to
@@ -211,7 +225,7 @@ impl Contract for SqlContract {
                     );
                     issues.push(ValidationIssue::at(
                         "statement-not-allowed",
-                        &message,
+                        message,
                         statement.path(),
                     ));
                 }
@@ -233,6 +247,7 @@ fn ordinal(path: Option<&str>) -> usize {
 /// Loads the contract a Location names: an empty reference is the bare
 /// contract, anything else the allowed kinds, `select,insert` or `read-only`.
 #[cfg(feature = "default")]
+#[derive(Debug)]
 pub struct SqlFactory;
 
 #[cfg(feature = "default")]
@@ -280,14 +295,27 @@ mod tests {
         let bare = SqlContract::new();
         assert_eq!(bare.descriptor().representation, "application/sql");
         assert!(!bare.is_bound());
-        assert!(bare.identify(&stream(SCRIPT, None)).expect("identify"));
+        assert!(
+            bare.identify(&stream(SCRIPT, None))
+                .expect("the Stream should be looked at")
+        );
         assert!(
             bare.identify(&stream("x", Some("application/sql; charset=utf-8")))
-                .expect("identify")
+                .expect("the Stream should be looked at")
         );
-        assert!(!bare.identify(&stream("<xml/>", None)).expect("identify"));
-        assert!(!bare.identify(&stream("", None)).expect("identify"));
-        let held = bare.validate(&stream(SCRIPT, None)).expect("validate");
+        assert!(
+            !bare
+                .identify(&stream("<xml/>", None))
+                .expect("the Stream should be looked at")
+        );
+        assert!(
+            !bare
+                .identify(&stream("", None))
+                .expect("the Stream should be looked at")
+        );
+        let held = bare
+            .validate(&stream(SCRIPT, None))
+            .expect("the Stream should be judged");
         assert!(held.valid, "{:?}", held.issues);
     }
 
@@ -298,7 +326,7 @@ mod tests {
                 "SELECT 'a;b -- c' FROM t; SELECT \"x;y\" FROM t",
                 None,
             ))
-            .expect("validate");
+            .expect("the Stream should be judged");
         assert!(held.valid, "{:?}", held.issues);
     }
 
@@ -307,7 +335,7 @@ mod tests {
         let bare = SqlContract::new();
         let held = bare
             .validate(&stream("SELECT 1;\nSELECT 2 /* never closed\n", None))
-            .expect("validate");
+            .expect("the Stream should be judged");
         assert_eq!(codes(&held), [("unterminated-comment", "statement 2")]);
         assert_eq!(
             held.issues[0].message,
@@ -315,7 +343,7 @@ mod tests {
         );
         let held = bare
             .validate(&stream("SELECT (1;\nEXPLAIN SELECT 1", None))
-            .expect("validate");
+            .expect("the Stream should be judged");
         assert_eq!(
             codes(&held),
             [
@@ -325,15 +353,19 @@ mod tests {
         );
         let held = bare
             .validate(&Stream::new(StreamId::new(1), vec![0x53, 0xff], None))
-            .expect("validate");
+            .expect("the Stream should be judged");
         assert_eq!(codes(&held), [("not-text", "byte 1")]);
     }
 
     #[test]
     fn a_bound_set_refuses_what_is_outside_it() {
-        let bound = SqlFactory.load("dml, Read-Only").expect("load");
+        let bound = SqlFactory
+            .load("dml, Read-Only")
+            .expect("the reference should load");
         assert_eq!(bound.descriptor().id.0, "sql:dml,read-only");
-        let held = bound.validate(&stream(SCRIPT, None)).expect("validate");
+        let held = bound
+            .validate(&stream(SCRIPT, None))
+            .expect("the Stream should be judged");
         assert!(!held.valid);
         assert_eq!(
             codes(&held),
@@ -346,22 +378,35 @@ mod tests {
             held.issues[0].message,
             "a CREATE statement at line 2; the contract allows dml,read-only"
         );
-        assert!(bound.identify(&stream(SCRIPT, None)).expect("identify"));
-        let read_only = SqlFactory.load("read-only").expect("load");
-        let held = read_only.validate(&stream(SCRIPT, None)).expect("validate");
+        assert!(
+            bound
+                .identify(&stream(SCRIPT, None))
+                .expect("the Stream should be looked at")
+        );
+        let read_only = SqlFactory
+            .load("read-only")
+            .expect("the reference should load");
+        let held = read_only
+            .validate(&stream(SCRIPT, None))
+            .expect("the Stream should be judged");
         assert_eq!(held.issues.len(), 3);
         let all = SqlFactory
             .load("ddl,dml,read-only,tcl,dcl,call,set")
-            .expect("load");
-        assert!(all.validate(&stream(SCRIPT, None)).expect("validate").valid);
+            .expect("the reference should load");
+        assert!(
+            all.validate(&stream(SCRIPT, None))
+                .expect("the Stream should be judged")
+                .valid
+        );
     }
 
     #[test]
     fn issues_from_both_claims_come_in_statement_order() {
-        let bound = SqlContract::allowing(Allowed::parse("select").expect("parse"));
+        let bound =
+            SqlContract::allowing(Allowed::parse("select").expect("the reference should parse"));
         let held = bound
             .validate(&stream("DROP TABLE t;\nSELECT (1;\nSELECT 'x", None))
-            .expect("validate");
+            .expect("the Stream should be judged");
         assert_eq!(
             codes(&held),
             [
@@ -375,17 +420,39 @@ mod tests {
     #[test]
     fn the_factory_refuses_a_word_it_does_not_know() {
         assert_eq!(SqlFactory.technology(), "sql");
-        assert_eq!(SqlFactory.load(" ").expect("bare").descriptor().id.0, "sql");
-        let error = SqlFactory.load("select,explain").err().expect("refused");
+        assert_eq!(
+            SqlFactory
+                .load(" ")
+                .expect("an empty reference should load the bare contract")
+                .descriptor()
+                .id
+                .0,
+            "sql"
+        );
+        let error = SqlFactory
+            .load("select,explain")
+            .err()
+            .expect("an unknown word should be refused");
         assert!(
             error
                 .message
                 .starts_with("\"explain\" is not a statement kind or class")
         );
         assert!(SqlFactory.load("select,").is_err());
-        assert!(SqlContract::allowing(Allowed::parse("call").expect("parse")).is_bound());
-        assert!(Allowed::parse("tcl").expect("parse").permits(Verb::Start));
-        assert!(!Allowed::parse("tcl").expect("parse").permits(Verb::Set));
+        assert!(
+            SqlContract::allowing(Allowed::parse("call").expect("the reference should parse"))
+                .is_bound()
+        );
+        assert!(
+            Allowed::parse("tcl")
+                .expect("the reference should parse")
+                .permits(Verb::Start)
+        );
+        assert!(
+            !Allowed::parse("tcl")
+                .expect("the reference should parse")
+                .permits(Verb::Set)
+        );
     }
 
     #[test]
@@ -396,12 +463,12 @@ mod tests {
         assert!(SqlFactory.open(Applies::Both, &[]).is_ok(), "bare");
         let bound = SqlFactory
             .open(Applies::Receive, &[given("reference", "select,insert")])
-            .expect("bound");
+            .expect("the reference should open the bound contract");
         assert!(bound.descriptor().id.0.contains("sql:"));
         let refused = SqlFactory
             .open(Applies::Send, &[given("unheard_of", "x")])
             .err()
-            .expect("an unknown setting is refused");
+            .expect("an unknown setting should be refused");
         assert!(
             refused.message.contains("unheard_of"),
             "{}",

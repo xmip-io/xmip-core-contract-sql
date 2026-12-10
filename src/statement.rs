@@ -8,6 +8,8 @@
 //! `VALUES` at parenthesis depth zero after it. Every issue is placed by
 //! `statement N`, counting the non-empty statements from 1.
 
+use std::borrow::Cow;
+
 use crate::lexer::{Token, tokenize};
 use contract::ValidationIssue;
 use sql::Verb;
@@ -57,14 +59,6 @@ impl Class {
         }
     }
 
-    /// The class `verb` belongs to; `CALL` and `SET` belong to none.
-    #[must_use]
-    pub fn of_verb(verb: Verb) -> Option<Class> {
-        Class::ALL
-            .into_iter()
-            .find(|class| class.members().contains(&verb))
-    }
-
     /// The kinds in the class.
     #[must_use]
     pub fn members(self) -> &'static [Verb] {
@@ -80,17 +74,17 @@ impl Class {
 
 /// One non-empty statement: where it began, what it began with, its kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Statement {
+pub struct Statement<'a> {
     /// Counted from 1 over the non-empty statements.
     pub ordinal: usize,
     pub line: usize,
     /// The first token's text as written.
-    pub keyword: String,
+    pub keyword: Cow<'a, str>,
     /// `None` when the first word is not a recognized keyword.
     pub kind: Option<Verb>,
 }
 
-impl Statement {
+impl Statement<'_> {
     /// `statement N`, the path every issue in it carries.
     #[must_use]
     pub fn path(&self) -> String {
@@ -100,18 +94,18 @@ impl Statement {
 
 /// A script read into statements, with every well-formedness issue found.
 #[derive(Debug, Default)]
-pub struct Script {
-    pub statements: Vec<Statement>,
+pub struct Script<'a> {
+    pub statements: Vec<Statement<'a>>,
     pub issues: Vec<ValidationIssue>,
 }
 
-impl Script {
+impl<'a> Script<'a> {
     /// Reads `text`: tokens, then statements, then the issues.
     #[must_use]
-    pub fn parse(text: &str) -> Self {
+    pub fn parse(text: &'a str) -> Self {
         let lexed = tokenize(text);
         let mut script = Script::default();
-        let mut open: Vec<&Token> = Vec::new();
+        let mut open: Vec<&Token<'a>> = Vec::new();
         for token in &lexed.tokens {
             if token.is_punct(';') {
                 script.close(&open);
@@ -125,28 +119,31 @@ impl Script {
         if let Some(error) = lexed.error {
             // The construct that never closed is in the statement being read:
             // the trailing one, or the one after the last `;`.
-            let ordinal = script.statements.len() + usize::from(!trailing);
+            let ordinal = script
+                .statements
+                .len()
+                .saturating_add(usize::from(!trailing));
             script
                 .issues
-                .push(issue(error.code, &error.message, ordinal));
+                .push(issue(error.code, error.message, ordinal));
         }
         script
     }
 
     /// Records the statement `tokens` form, if any, and its issues.
-    fn close(&mut self, tokens: &[&Token]) {
-        let Some(first) = tokens.first() else {
+    fn close(&mut self, tokens: &[&Token<'a>]) {
+        let Some((first, rest)) = tokens.split_first() else {
             return;
         };
-        let ordinal = self.statements.len() + 1;
+        let ordinal = self.statements.len().saturating_add(1);
         if let Some(message) = imbalance(tokens) {
             self.issues
-                .push(issue("unbalanced-parenthesis", &message, ordinal));
+                .push(issue("unbalanced-parenthesis", message, ordinal));
         }
-        let (kind, unknown) = classify(tokens);
+        let (kind, unknown) = classify(first, rest);
         if let Some(message) = unknown {
             self.issues
-                .push(issue("unknown-statement", &message, ordinal));
+                .push(issue("unknown-statement", message, ordinal));
         }
         self.statements.push(Statement {
             ordinal,
@@ -166,7 +163,7 @@ impl Script {
 }
 
 /// Why the parentheses do not balance, or `None` when they do.
-fn imbalance(tokens: &[&Token]) -> Option<String> {
+fn imbalance(tokens: &[&Token<'_>]) -> Option<String> {
     let mut depth = 0usize;
     let mut opened = 0;
     for token in tokens {
@@ -174,20 +171,20 @@ fn imbalance(tokens: &[&Token]) -> Option<String> {
             if depth == 0 {
                 opened = token.line;
             }
-            depth += 1;
+            depth = depth.saturating_add(1);
         } else if token.is_punct(')') {
             if depth == 0 {
                 return Some(format!("a `)` at line {} closes nothing", token.line));
             }
-            depth -= 1;
+            depth = depth.saturating_sub(1);
         }
     }
     (depth > 0).then(|| format!("the `(` at line {opened} never closes"))
 }
 
-/// The statement's kind, and the message when it has none.
-fn classify(tokens: &[&Token]) -> (Option<Verb>, Option<String>) {
-    let first = tokens[0];
+/// The kind of the statement that opens with `first`, `rest` after it, and
+/// the message when it has none.
+fn classify(first: &Token<'_>, rest: &[&Token<'_>]) -> (Option<Verb>, Option<String>) {
     let Some(word) = first.word() else {
         let message = format!(
             "begins with {:?} at line {}, not a keyword",
@@ -195,10 +192,11 @@ fn classify(tokens: &[&Token]) -> (Option<Verb>, Option<String>) {
         );
         return (None, Some(message));
     };
-    if word != "WITH" {
-        let Some(kind) = Verb::of_name(&word) else {
+    if !word.eq_ignore_ascii_case("WITH") {
+        let Some(kind) = Verb::of_name(word) else {
             let message = format!(
-                "begins with {word} at line {}, not a recognized statement",
+                "begins with {} at line {}, not a recognized statement",
+                word.to_ascii_uppercase(),
                 first.line
             );
             return (None, Some(message));
@@ -206,13 +204,13 @@ fn classify(tokens: &[&Token]) -> (Option<Verb>, Option<String>) {
         return (Some(kind), None);
     }
     let mut depth = 0usize;
-    for token in &tokens[1..] {
+    for token in rest {
         if token.is_punct('(') {
-            depth += 1;
+            depth = depth.saturating_add(1);
         } else if token.is_punct(')') {
             depth = depth.saturating_sub(1);
         } else if depth == 0
-            && let Some(kind) = token.word().and_then(|w| Verb::of_name(&w))
+            && let Some(kind) = token.word().and_then(Verb::of_name)
             && WITH_BODIES.contains(&kind)
         {
             return (Some(kind), None);
@@ -235,7 +233,7 @@ const WITH_BODIES: [Verb; 6] = [
     Verb::Values,
 ];
 
-fn issue(code: &'static str, message: &str, ordinal: usize) -> ValidationIssue {
+fn issue(code: &'static str, message: String, ordinal: usize) -> ValidationIssue {
     ValidationIssue::at(code, message, format!("statement {ordinal}"))
 }
 
@@ -324,9 +322,6 @@ mod tests {
     fn classes_partition_the_kinds_they_name() {
         assert_eq!(Class::of_name("READ-ONLY"), Some(Class::ReadOnly));
         assert_eq!(Verb::of_name("Merge"), Some(Verb::Merge));
-        assert_eq!(Class::of_verb(Verb::Merge), Some(Class::Dml));
-        assert_eq!(Class::of_verb(Verb::Call), None);
-        assert_eq!(Class::of_verb(Verb::Set), None);
         let classed: usize = Class::ALL.iter().map(|c| c.members().len()).sum();
         assert_eq!(classed, Verb::ALL.len() - 2);
         for kind in Verb::ALL {
